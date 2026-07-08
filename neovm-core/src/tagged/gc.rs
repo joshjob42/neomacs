@@ -373,6 +373,56 @@ fn gc_thread() -> std::sync::MutexGuard<'static, std::sync::mpsc::Sender<GcReque
         .expect("gc thread channel poisoned")
 }
 
+/// Hard deadline for a mutator blocked waiting on the process-global GC worker.
+///
+/// The worker (`gc_thread`) is a single serial thread shared by every heap.
+/// `run_concurrent_mark` only exits when its OWNING heap sets `gc_stop`, so an
+/// un-joined concurrent mark monopolizes the worker's request FIFO — any other
+/// heap's `MarkAll` / mark-exit wait then blocks *forever* (observed: a
+/// single-threaded run wedged here for 68 minutes). Past this deadline we treat
+/// the worker as wedged and fail loudly with a diagnostic instead of hanging.
+/// Generous so a legitimately long stop-the-world mark can never trip it.
+const GC_WORKER_RESPONSE_DEADLINE_SECS: u64 = 120;
+
+/// Block for a one-shot `()` response from the GC worker, converting a wedged
+/// (monopolized) worker from a silent, permanent deadlock into a bounded panic
+/// with a diagnostic.
+///
+/// On the happy path this is equivalent to `recv()` — it returns the instant the
+/// worker responds. Returns `false` (rather than panicking) if the worker's
+/// channel has disconnected (the worker is gone), so callers keep their existing
+/// "worker gone" handling. Panics only when the worker is present but
+/// unresponsive past [`GC_WORKER_RESPONSE_DEADLINE_SECS`] — a genuine deadlock,
+/// which is far better surfaced as a bounded, message-bearing failure than as an
+/// unkillable hang.
+#[must_use]
+fn wait_for_gc_worker(rx: &std::sync::mpsc::Receiver<()>, what: &str) -> bool {
+    use std::sync::mpsc::RecvTimeoutError;
+    let step = std::time::Duration::from_secs(5);
+    let mut waited_secs: u64 = 0;
+    loop {
+        match rx.recv_timeout(step) {
+            Ok(()) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {
+                waited_secs += step.as_secs();
+                tracing::warn!(
+                    "neovm-gc worker unresponsive for {what} after {waited_secs}s; the \
+                     process-global serial GC thread may be monopolized by an un-joined \
+                     concurrent mark"
+                );
+                assert!(
+                    waited_secs < GC_WORKER_RESPONSE_DEADLINE_SECS,
+                    "neovm-gc worker did not respond to {what} within \
+                     {GC_WORKER_RESPONSE_DEADLINE_SECS}s: the process-global GC thread is \
+                     wedged — an un-joined concurrent mark is monopolizing the request FIFO \
+                     (see the serial-worker note on `gc_thread`)"
+                );
+            }
+        }
+    }
+}
+
 /// Atomically set an OWNED cons cell's mark bit using only its pointer. The mark
 /// bitmap lives at `block_base + CONS_MARKS_OFFSET`, derivable from the pointer
 /// with no `&TaggedHeap`, so the concurrent GC thread marks conses without an
@@ -6051,7 +6101,12 @@ impl TaggedHeap {
             .send(GcRequest::MarkAll(HeapPtr(ptr), done_tx))
             .expect("neovm-gc thread is gone");
         // Block until the GC thread has finished marking on the shared heap.
-        done_rx.recv().expect("neovm-gc thread did not respond");
+        // A wedged worker (another heap's un-joined concurrent mark monopolizing
+        // the serial FIFO) surfaces as a bounded panic instead of a silent hang.
+        assert!(
+            wait_for_gc_worker(&done_rx, "MarkAll"),
+            "neovm-gc thread is gone"
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -6365,7 +6420,10 @@ impl TaggedHeap {
             cvar.notify_all();
         }
         if let Some(rx) = self.gc_exited.take() {
-            let _ = rx.recv(); // block until the GC thread leaves its mark loop
+            // Block until the GC thread leaves its mark loop. Tolerates a gone
+            // worker (disconnected); a present-but-wedged worker past the
+            // deadline panics with a diagnostic instead of hanging forever.
+            let _ = wait_for_gc_worker(&rx, "concurrent-mark exit");
         }
         self.concurrent_mark_running = false;
         TAGGED_HEAP_CONCURRENT_ACTIVE.with(|c| c.set(false));
