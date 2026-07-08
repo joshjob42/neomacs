@@ -17081,6 +17081,38 @@ fn gc_threshold_grows_with_live_heap() {
 }
 
 #[test]
+fn gc_force_finish_cap_is_bounded_absolutely() {
+    // Regression guard for the concurrent-GC OOM. The collector's ONLY
+    // backpressure is the `must_finish` force-finish path, gated by
+    // `gc_force_finish_cap(gc_threshold)`. `gc_threshold` grows with the live
+    // heap to ~live_bytes/2, clamped only to GC_HI_THRESHOLD_BYTES (= i64::MAX/2)
+    // — see `gc_threshold_grows_with_live_heap` above. When the cap was a bare
+    // `4 * gc_threshold` it was therefore effectively infinite, `must_finish`
+    // never fired, and allocation outran the collector until the process was
+    // OOM-killed (44 GB RSS / 148 GB VM). The cap must stay absolutely bounded.
+
+    // Small heaps keep the `4x` adaptive backstop unchanged.
+    assert_eq!(gc_force_finish_cap(0), 0);
+    assert_eq!(gc_force_finish_cap(1_000), 4_000);
+
+    // A huge / unbounded threshold is clamped to the absolute ceiling.
+    assert_eq!(gc_force_finish_cap(usize::MAX), GC_MAX_ALLOC_BEFORE_FORCE_BYTES);
+    assert_eq!(
+        gc_force_finish_cap((i64::MAX as usize) / 2),
+        GC_MAX_ALLOC_BEFORE_FORCE_BYTES
+    );
+
+    // Exactly at the crossover the clamp engages; just below, `4x` is exact.
+    let crossover = GC_MAX_ALLOC_BEFORE_FORCE_BYTES / 4;
+    assert_eq!(gc_force_finish_cap(crossover - 1), (crossover - 1) * 4);
+    assert_eq!(gc_force_finish_cap(crossover), GC_MAX_ALLOC_BEFORE_FORCE_BYTES);
+    assert_eq!(
+        gc_force_finish_cap(crossover + 1),
+        GC_MAX_ALLOC_BEFORE_FORCE_BYTES
+    );
+}
+
+#[test]
 fn gc_explicit_huge_cons_threshold_stays_the_floor() {
     crate::test_utils::init_test_tracing();
     let mut ev = Context::new();

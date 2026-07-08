@@ -88,6 +88,39 @@ const GC_PERCENT_SCALE: u64 = 1_000_000;
 /// raise, never lower, and `GC_HI_THRESHOLD_BYTES` still caps the result.
 const GC_LIVE_GROWTH_NUM: u128 = 1;
 const GC_LIVE_GROWTH_DEN: u128 = 2;
+/// Absolute ceiling on bytes allocated since the last GC before the mutator is
+/// FORCED to synchronously terminate an in-flight concurrent mark, regardless of
+/// the adaptive `gc_threshold`.
+///
+/// This is the sole backpressure that keeps mutator allocation from outrunning
+/// the concurrent collector. It must be absolute: the emergency cap used to be
+/// `4 × gc_threshold`, but `gc_threshold` grows with the live heap up to
+/// `GC_HI_THRESHOLD_BYTES` (= i64::MAX/2), so `4 × gc_threshold` was effectively
+/// unbounded and `must_finish` never fired. Because every object allocated
+/// while a mark is running is born black (survives the cycle as floating
+/// garbage), an unbounded cap let `live_bytes` — and therefore the cap itself —
+/// ratchet upward without limit, exhausting RAM (observed: a single test process
+/// reached 44 GB RSS / 148 GB VM and was OOM-killed under parallel load).
+///
+/// Bounding it absolutely forces the mutator to block on termination before
+/// allocation-since-GC exceeds this ceiling, independent of the adaptive
+/// cadence, while leaving normal-operation GC frequency untouched. Tunable;
+/// 512 MiB caps worst-case per-heap floating garbage at ~this value.
+const GC_MAX_ALLOC_BEFORE_FORCE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Bytes-allocated-since-GC beyond which the mutator must synchronously
+/// terminate an in-flight concurrent mark (the `must_finish` backpressure).
+///
+/// `4 × gc_threshold` preserves the adaptive backstop for small heaps, but is
+/// bounded absolutely by [`GC_MAX_ALLOC_BEFORE_FORCE_BYTES`] so it cannot ride
+/// the unbounded adaptive `gc_threshold` and let allocation outrun the
+/// collector without limit (born-black floating garbage → OOM).
+fn gc_force_finish_cap(gc_threshold: usize) -> usize {
+    gc_threshold
+        .saturating_mul(4)
+        .min(GC_MAX_ALLOC_BEFORE_FORCE_BYTES)
+}
+
 pub(crate) const INTERNAL_COMPILER_FUNCTION_OVERRIDES: &str =
     "internal--compiler-function-overrides";
 
@@ -7301,7 +7334,13 @@ impl Context {
                 // has drained, run the (short) stop-the-world termination; else
                 // return immediately and keep mutating — this is the pause win.
                 // A hard cap forces termination if allocation outruns marking.
-                let cap = (*heap_ptr).gc_threshold().saturating_mul(4);
+                // The cap is bounded absolutely (not just `4 × gc_threshold`):
+                // `gc_threshold` grows with the live heap up to
+                // `GC_HI_THRESHOLD_BYTES`, so `4 × gc_threshold` alone is
+                // effectively unbounded and lets allocation outrun the collector
+                // without limit (born-black floating garbage → OOM). See
+                // `GC_MAX_ALLOC_BEFORE_FORCE_BYTES`.
+                let cap = gc_force_finish_cap((*heap_ptr).gc_threshold());
                 let must_finish = (*heap_ptr).bytes_since_gc() > cap;
                 if (*heap_ptr).concurrent_mark_done() || must_finish {
                     self.terminate_concurrent_mark(heap_ptr);
